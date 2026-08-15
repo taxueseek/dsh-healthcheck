@@ -1,0 +1,48 @@
+{
+  "name": "dsh-healthcheck",
+  "version": "0.1.0",
+  "description": "DeepSeek Harness 环境体检插件：磁盘/内存/延迟/缓存膨胀/插件版本落后检测，历史基线趋势对比。只读，不删任何东西。融入了 sys-doctor/pc-guardian 的体检方法论。",
+  "keywords": [
+    "deepseek",
+    "harness",
+    "dsh",
+    "cordis",
+    "plugin",
+    "health",
+    "diagnostic",
+    "cleanup",
+    "体检"
+  ],
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "cordis.patch.yml",
+    "README.md",
+    "README.zh.md"
+  ],
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/dsh-tools": "^0.1.0-rc.6",
+    "@deepseek-ai/schemastery": "^3.18.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.2.0",
+    "typescript": "^5.7.2"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "test": "node --test",
+    "prepublishOnly": "npm run build && npm test"
+  }
+}

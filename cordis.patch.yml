@@ -1,0 +1,13 @@
+# dsh-healthcheck bundle patch: register the health-check toolkit.
+# The row id must match the exported cordis `name` in src/index.ts.
+- insert:
+    - id: healthcheck-toolkit
+      name: 'dsh-healthcheck'
+      config:
+        stateDir: '~/.dsh/health'
+        historyLimit: 200
+        diskWarnPct: 80
+        diskCriticalPct: 90
+        memoryWarnPct: 80
+        latencyWarnMs: 150
+        scanTimeoutMs: 30000
