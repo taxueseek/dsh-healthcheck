@@ -74,3 +74,13 @@ npm run build     # tsc 编译
 ## 许可
 
 MIT
+
+## 安装
+
+\`\`\`sh
+dsh plugin --profile web add taxueseek/dsh-healthcheck
+\`\`\`
+
+## 贡献
+
+欢迎提交 PR。
