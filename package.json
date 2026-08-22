@@ -1,6 +1,6 @@
 {
   "name": "dsh-healthcheck",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "DeepSeek Harness 环境体检插件：磁盘/内存/延迟/缓存膨胀/插件版本落后检测，历史基线趋势对比。只读，不删任何东西。融入了 sys-doctor/pc-guardian 的体检方法论。",
   "keywords": [
     "deepseek",
