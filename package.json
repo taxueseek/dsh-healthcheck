@@ -42,6 +42,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
+    "prepare": "pnpm run build",
     "test": "node --test",
     "prepublishOnly": "npm run build && npm test"
   }
