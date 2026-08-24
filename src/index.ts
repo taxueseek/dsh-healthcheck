@@ -14,10 +14,10 @@
 // 只读设计：本插件只体检和报告，绝不自动删除任何东西。
 // 清理动作交给模型根据报告决定（或用户手动执行）。
 
-import { execFile } from 'node:child_process'
+import { execFile, spawnSync } from 'node:child_process'
 import { homedir, hostname } from 'node:os'
 import { stat } from 'node:fs/promises'
-import { join } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import z from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 
@@ -60,6 +60,18 @@ function run(cmd: string, args: string[], timeoutMs: number): Promise<{ code: nu
       else resolve({ code: (err as NodeJS.ErrnoException & { code?: number }).code === 'ETIMEDOUT' ? -1 : 1, stdout: stdout?.toString() ?? '', stderr: stderr?.toString() ?? '' })
     })
   })
+}
+
+/** 跨平台命令存在性探测：直接执行命令本身，不依赖 shell 内建（Windows 无 command -v）。 */
+function commandExists(name: string): boolean {
+  try {
+    const probe = spawnSync(name, ['--version'], { stdio: 'ignore', timeout: 5000 })
+    if (probe.status === 0) return true
+    // --version 可能退出非 0（如部分命令仅接受子命令），此时 fallback 到 -h。
+    return spawnSync(name, ['-h'], { stdio: 'ignore', timeout: 5000 }).status === 0
+  } catch {
+    return false
+  }
 }
 
 function humanSize(n: number): string {
@@ -158,8 +170,8 @@ async function envFacts(): Promise<Record<string, unknown>> {
   const out: Record<string, unknown> = { platform: process.platform, arch: process.arch }
   const toolResults: Record<string, boolean> = {}
   for (const t of tools) {
-    const r = await run('sh', ['-c', `command -v ${t} >/dev/null 2>&1`], 5000)
-    toolResults[t] = r.code === 0
+    // 跨平台探测：Node 直接跑命令，不依赖 sh / command -v（Windows 无 sh 与 command 内建）。
+    toolResults[t] = commandExists(t)
   }
   out.tools = toolResults
   return out
@@ -431,8 +443,22 @@ export function defineHealthTool(
   })
 }
 
+/** Expand ~/… so cordis patch literals never become cwd-relative `~/`. */
+function expandHome(raw: string): string {
+  const t = raw.trim()
+  if (t === '~') return homedir()
+  if (t.startsWith('~/') || t.startsWith('~\\')) return join(homedir(), t.slice(2))
+  return t
+}
+
+function resolvePath(raw: string): string {
+  const t = expandHome(raw)
+  return isAbsolute(t) ? t : resolve(t)
+}
+
 export function apply(ctx: any, config: HealthcheckConfig): void {
   const home = homedir()
+  const stateDir = resolvePath(config.stateDir)
   const profilePkgPath = join(process.cwd(), 'package.json')
 
   const collect = async (): Promise<HealthResult> => {
@@ -444,7 +470,7 @@ export function apply(ctx: any, config: HealthcheckConfig): void {
       pluginVersions(profilePkgPath),
       envFacts()
     ])
-    const prev = await loadPrevious(config.stateDir)
+    const prev = await loadPrevious(stateDir)
 
     // 趋势：磁盘已用增量（GB），对比上次快照
     const prevDisk = (prev?.disk ?? {}) as { used?: number }
@@ -506,7 +532,7 @@ export function apply(ctx: any, config: HealthcheckConfig): void {
   }
 
   const save = async (r: HealthResult): Promise<void> => {
-    await saveSnapshot(config.stateDir, {
+    await saveSnapshot(stateDir, {
       timestamp: new Date().toISOString(),
       disk: { used: r.disk.used },
       memory: { pressurePct: r.memory.pressurePct },
