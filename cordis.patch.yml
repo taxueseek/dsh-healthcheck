@@ -9,5 +9,6 @@
         diskWarnPct: 80
         diskCriticalPct: 90
         memoryWarnPct: 80
+        memoryCriticalPct: 95
         latencyWarnMs: 150
         scanTimeoutMs: 30000

@@ -14,10 +14,11 @@
 // 只读设计：本插件只体检和报告，绝不自动删除任何东西。
 // 清理动作交给模型根据报告决定（或用户手动执行）。
 
-import { execFile, spawnSync } from 'node:child_process'
-import { homedir, hostname } from 'node:os'
+import { execFile } from 'node:child_process'
+import { accessSync, constants, statSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { stat } from 'node:fs/promises'
-import { isAbsolute, join, resolve } from 'node:path'
+import { delimiter, isAbsolute, join, resolve } from 'node:path'
 import z from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 
@@ -37,9 +38,11 @@ export interface HealthcheckConfig {
   diskCriticalPct: number
   /** 内存压力阈值（%）：超过记 WARNING。 */
   memoryWarnPct: number
+  /** 内存压力阈值（%）：超过记 CRITICAL。 */
+  memoryCriticalPct: number
   /** 网络延迟阈值（ms）：超过记 WARNING。 */
   latencyWarnMs: number
-  /** 单次 du 扫描超时（ms）。 */
+  /** 单次 du / npm 查询超时（ms）。 */
   scanTimeoutMs: number
 }
 
@@ -49,6 +52,7 @@ export const Config = z.object({
   diskWarnPct: z.number().default(80),
   diskCriticalPct: z.number().default(90),
   memoryWarnPct: z.number().default(80),
+  memoryCriticalPct: z.number().default(95),
   latencyWarnMs: z.number().default(150),
   scanTimeoutMs: z.number().default(30_000)
 })
@@ -57,21 +61,31 @@ function run(cmd: string, args: string[], timeoutMs: number): Promise<{ code: nu
   return new Promise((resolve) => {
     execFile(cmd, args, { timeout: timeoutMs }, (err, stdout, stderr) => {
       if (err === null) resolve({ code: 0, stdout: stdout.toString(), stderr: stderr.toString() })
-      else resolve({ code: (err as NodeJS.ErrnoException & { code?: number }).code === 'ETIMEDOUT' ? -1 : 1, stdout: stdout?.toString() ?? '', stderr: stderr?.toString() ?? '' })
+      else resolve({ code: 1, stdout: stdout?.toString() ?? '', stderr: stderr?.toString() ?? '' })
     })
   })
 }
 
-/** 跨平台命令存在性探测：直接执行命令本身，不依赖 shell 内建（Windows 无 command -v）。 */
+/** 跨平台命令存在性：直接扫 PATH 找可执行文件。本质就是「PATH 上有没有这个文件」，
+ *  不 spawn 进程、毫秒级、不阻塞事件循环（旧实现串行 spawnSync 最坏 8×10s）。 */
 function commandExists(name: string): boolean {
-  try {
-    const probe = spawnSync(name, ['--version'], { stdio: 'ignore', timeout: 5000 })
-    if (probe.status === 0) return true
-    // --version 可能退出非 0（如部分命令仅接受子命令），此时 fallback 到 -h。
-    return spawnSync(name, ['-h'], { stdio: 'ignore', timeout: 5000 }).status === 0
-  } catch {
-    return false
+  const pathEnv = process.env.PATH ?? ''
+  const exts = process.platform === 'win32'
+    ? (process.env.PATHEXT ?? '.exe;.cmd;.bat;.com').split(';')
+    : ['']
+  for (const dir of pathEnv.split(delimiter)) {
+    if (dir === '') continue
+    for (const ext of exts) {
+      const full = join(dir, name + ext)
+      try {
+        // PATH 上与工具同名的目录会过 X_OK（目录 x 位是搜索权限），先确认是文件
+        if (!statSync(full).isFile()) continue
+        accessSync(full, constants.X_OK)
+        return true
+      } catch { /* 下一个候选 */ }
+    }
   }
+  return false
 }
 
 function humanSize(n: number): string {
@@ -82,40 +96,65 @@ function humanSize(n: number): string {
   return `${n.toFixed(1)} PB`
 }
 
-/** 目录字节数（走 du，单目录一次调用，超时安全）。 */
-async function dirBytes(dir: string, timeoutMs: number): Promise<number> {
+/** 目录字节数（走 du，单目录一次调用，超时安全）。失败返回 null，不静默当 0。 */
+async function dirBytes(dir: string, timeoutMs: number): Promise<number | null> {
   const r = await run('du', ['-sk', dir], timeoutMs)
-  if (r.code !== 0) return 0
+  if (r.code !== 0) return null
   const kb = Number(r.stdout.trim().split(/\s+/)[0])
-  return Number.isFinite(kb) ? kb * 1024 : 0
+  return Number.isFinite(kb) ? kb * 1024 : null
 }
 
 interface DiskInfo {
   path: string
-  total: number
-  free: number
-  used: number
+  total: number | null
+  free: number | null
+  used: number | null
   usedPct: number | null
   error?: string
 }
 
-/** macOS 用 /System/Volumes/Data（APFS 系统卷 df 数字误导），其他平台用 /。 */
+/** macOS 用 /System/Volumes/Data（APFS 系统卷 df 数字误导），其他平台用 /。失败返回 null，不写 0 污染趋势快照。 */
 async function diskInfo(): Promise<DiskInfo> {
   const path = process.platform === 'darwin' ? '/System/Volumes/Data' : '/'
   try {
     const r = await run('df', ['-k', path], 10_000)
-    if (r.code !== 0) return { path, total: 0, free: 0, used: 0, usedPct: null, error: r.stderr.trim() }
+    if (r.code !== 0) return { path, total: null, free: null, used: null, usedPct: null, error: r.stderr.trim() || 'df 失败' }
     const line = r.stdout.trim().split('\n').pop() ?? ''
     const parts = line.split(/\s+/)
     const kb = (i: number) => Number(parts[i]) * 1024
     const total = kb(1)
     const used = kb(2)
     const free = kb(3)
+    if (!Number.isFinite(total) || !Number.isFinite(used) || !Number.isFinite(free)) {
+      return { path, total: null, free: null, used: null, usedPct: null, error: 'df 输出无法解析' }
+    }
     const usedPct = total > 0 ? Math.round((used / total) * 1000) / 10 : null
     return { path, total, free, used, usedPct }
   } catch (e) {
-    return { path, total: 0, free: 0, used: 0, usedPct: null, error: String((e as Error).message) }
+    return { path, total: null, free: null, used: null, usedPct: null, error: String((e as Error).message) }
   }
+}
+
+/** 解析 vm_stat 输出。macOS 数值带千分位逗号且以句点结尾（如 "Pages free:  1,234,567."），须全局去除。 */
+export function parseVmStat(text: string): { pageSize: number; vals: Record<string, number> } {
+  let pageSize = 4096
+  const vals: Record<string, number> = {}
+  for (const line of text.split('\n')) {
+    if (line.includes('page size of')) {
+      const sizeMatch = line.match(/page size of\s+(\d+)/)
+      if (sizeMatch !== null) {
+        const parsed = Number(sizeMatch[1])
+        if (Number.isFinite(parsed) && parsed > 0) pageSize = parsed
+      }
+      continue
+    }
+    const idx = line.indexOf(':')
+    if (idx === -1) continue
+    const k = line.slice(0, idx).trim()
+    const n = Number(line.slice(idx + 1).trim().replace(/[.,]/g, ''))
+    if (k !== '' && Number.isFinite(n)) vals[k] = n
+  }
+  return { pageSize, vals }
 }
 
 /** macOS 内存压力（vm_stat 页统计换算），非 macOS 返回 null。 */
@@ -123,42 +162,27 @@ async function memoryPressure(): Promise<{ pressurePct: number | null; freeMb: n
   if (process.platform !== 'darwin') return { pressurePct: null, freeMb: null }
   const r = await run('vm_stat', [], 10_000)
   if (r.code !== 0) return { pressurePct: null, freeMb: null }
-  let pageSize = 4096
-  const vals: Record<string, number> = {}
-  for (const line of r.stdout.split('\n')) {
-    if (line.includes('page size of')) {
-      try {
-        pageSize = Number(line.split('of')[1].trim().replace('.', '')) * 1024
-      } catch { /* keep default */ }
-    }
-    if (line.includes(':')) {
-      const [k, v] = line.split(':', 1) as [string, string]
-      const raw = line.slice(line.indexOf(':') + 1)
-      const n = Number(raw.trim().replace('.', '').replace(',', ''))
-      if (Number.isFinite(n)) vals[k.trim()] = n
-    }
-  }
+  const { pageSize, vals } = parseVmStat(r.stdout)
   const freePages = vals['Pages free'] ?? 0
   const active = vals['Pages active'] ?? 0
-  const wired = vals['Pages wired'] ?? 0
+  const inactive = vals['Pages inactive'] ?? 0
+  const wired = vals['Pages wired down'] ?? vals['Pages wired'] ?? 0
   const speculative = vals['Pages speculative'] ?? 0
   const compressed = vals['Pages occupied by compressor'] ?? 0
-  const totalUsed = active + wired + speculative + compressed
-  const freeMb = Math.round((freePages * pageSize) / 1024 / 1024)
-  // 压力 ≈ (活跃 + 压缩 + 线缆) / 全部非空闲页；粗略但能反映趋势
-  const totalPages = freePages + totalUsed + (vals['Pages purgeable'] ?? 0) + (vals['Pages stored in compressor'] ?? 0)
-  const pressurePct = totalPages > 0 ? Math.min(100, Math.round((totalUsed / totalPages) * 1000) / 10) : null
+  const used = active + wired + compressed
+  const freeMbRaw = Math.round((freePages * pageSize) / 1024 / 1024)
+  const freeMb = Number.isFinite(freeMbRaw) ? freeMbRaw : null
+  // 压力 ≈ (活跃 + 线缆 + 压缩) / 可编址页总和；分母含 inactive/speculative 等易回收页，粗略但能反映趋势
+  const totalPages = freePages + active + inactive + speculative + wired + compressed
+  const pressurePct = totalPages > 0 ? Math.min(100, Math.round((used / totalPages) * 1000) / 10) : null
   return { pressurePct, freeMb }
 }
 
-/** 网络延迟（ping 8.8.8.8 三次取均值），失败返回 null。 */
+/** 网络延迟（ping 8.8.8.8 三次取均值，macOS/Linux 输出第二段是 avg），失败返回 null。 */
 async function latencyMs(): Promise<number | null> {
-  const args = process.platform === 'darwin'
-    ? ['-c', '3', '-i', '0.3', '8.8.8.8']
-    : ['-c', '3', '-i', '0.3', '8.8.8.8']
-  const r = await run('ping', args, 15_000)
+  const r = await run('ping', ['-c', '3', '-i', '0.3', '8.8.8.8'], 15_000)
   if (r.code !== 0) return null
-  const m = r.stdout.match(/=\s*([\d.]+)\s*\//)
+  const m = r.stdout.match(/=\s*[\d.]+\/([\d.]+)\//)
   if (m === null) return null
   const v = Number(m[1])
   return Number.isFinite(v) ? Math.round(v * 10) / 10 : null
@@ -177,26 +201,37 @@ async function envFacts(): Promise<Record<string, unknown>> {
   return out
 }
 
-/** dsh 数据目录膨胀扫描（~/.dsh 下各子目录）。 */
-async function dshDirs(home: string): Promise<Array<{ path: string; size: number }>> {
-  const candidates = [
-    'clipboard', 'sessions', 'profiles', 'storages', 'health'
-  ]
-  const out: Array<{ path: string; size: number }> = []
-  for (const c of candidates) {
-    const p = join(home, '.dsh', c)
-    try {
-      const s = await stat(p)
-      if (!s.isDirectory()) continue
-    } catch { continue }
-    out.push({ path: `~/.dsh/${c}`, size: await dirBytes(p, 30_000) })
+/** dsh 数据目录膨胀扫描：readdir 全量枚举 ~/.dsh 一级子目录（不预设名单，完全穷尽；软链目录 stat 跟随），并行 du。 */
+async function dshDirs(home: string, timeoutMs: number): Promise<Array<{ path: string; size: number | null }>> {
+  const root = join(home, '.dsh')
+  const { readdir } = await import('node:fs/promises')
+  let names: string[]
+  try {
+    const dirEntries = await readdir(root, { withFileTypes: true })
+    names = []
+    for (const e of dirEntries) {
+      if (e.isDirectory()) {
+        names.push(e.name)
+        continue
+      }
+      // isDirectory() 是 lstat 语义，软链到外置盘的子目录（膨胀高危场景）要 stat 跟随确认
+      if (e.isSymbolicLink()) {
+        try {
+          if ((await stat(join(root, e.name))).isDirectory()) names.push(e.name)
+        } catch { /* 断链跳过 */ }
+      }
+    }
+  } catch {
+    return []
   }
-  return out.sort((a, b) => b.size - a.size)
+  const out = await Promise.all(
+    names.map(async (c) => ({ path: `~/.dsh/${c}`, size: await dirBytes(join(root, c), timeoutMs) }))
+  )
+  return out.sort((a, b) => (b.size ?? -1) - (a.size ?? -1))
 }
 
-/** 插件版本对比：读 profile package.json 的 bundles，npm 查最新版。 */
-async function pluginVersions(profilePkgPath: string): Promise<Array<Record<string, unknown>>> {
-  const out: Array<Record<string, unknown>> = []
+/** 插件版本对比：读 profile package.json 的 bundles，并行 npm 查最新版（旧实现串行，N 包最坏 N×20s）。 */
+async function pluginVersions(profilePkgPath: string, timeoutMs: number): Promise<Array<Record<string, unknown>>> {
   try {
     const { readFile } = await import('node:fs/promises')
     const pkg = JSON.parse(await readFile(profilePkgPath, 'utf8'))
@@ -212,26 +247,167 @@ async function pluginVersions(profilePkgPath: string): Promise<Array<Record<stri
       if (v.startsWith('file:') || v.startsWith('github:')) continue
       installed.push({ name: depName, version: v })
     }
-    for (const { name, version } of installed) {
-      const r = await run('npm', ['view', name, 'version', '--json'], 20_000)
-      let latest = ''
-      if (r.code === 0) {
-        try {
-          const parsed = JSON.parse(r.stdout.trim())
-          latest = typeof parsed === 'string' ? parsed : String(parsed)
-        } catch { /* ignore */ }
-      }
-      out.push({
-        name,
-        installed: version,
-        latest: latest || null,
-        outdated: latest !== '' && latest !== version
+    return await Promise.all(
+      installed.map(async ({ name, version }) => {
+        const r = await run('npm', ['view', name, 'version', '--json'], timeoutMs)
+        let latest = ''
+        if (r.code === 0) {
+          try {
+            const parsed = JSON.parse(r.stdout.trim())
+            latest = typeof parsed === 'string' ? parsed : String(parsed)
+          } catch { /* ignore */ }
+        }
+        return {
+          name,
+          installed: version,
+          latest: latest || null,
+          outdated: latest !== '' && latest !== version
+        }
       })
-    }
+    )
   } catch (e) {
-    out.push({ name: 'profile', error: String((e as Error).message) })
+    return [{ name: 'profile', error: String((e as Error).message) }]
   }
-  return out
+}
+
+// ============================================================
+// DSH 宿主自身体检（借鉴 louisyeaaah/dsh-doctor，只读）：
+//   1. 插件行：loader.entries() 统计 running / not-running / disabled
+//   2. patch 行：重复 id、profile 声明但未安装的 bundle
+// 服务全部经 ctx.get() 容错获取：拿不到就置 null / available: false，不影响环境体检。
+// ============================================================
+
+export interface HostEntryRow {
+  id: string
+  name: string
+  state: 'running' | 'not-running' | 'disabled'
+}
+
+export interface HostFacts {
+  available: boolean
+  entries: {
+    total: number
+    active: number
+    disabled: number
+    notRunning: number
+    notRunningRows: HostEntryRow[]
+  } | null
+  patch: {
+    path: string | null
+    duplicateIds: Array<{ id: string; count: number }>
+    missingBundles: string[]
+  } | null
+  runtime: { node: string; electron: string | undefined; loaderApi: string | undefined }
+}
+
+/** 插件行清单：有 entry 但没有活动 fiber 的行就是「没跑起来」的嫌疑行。 */
+export function collectEntries(ctx: any): {
+  rows: HostEntryRow[]
+  total: number
+  active: number
+  disabled: number
+  notRunning: number
+} | null {
+  try {
+    const loader = ctx?.get?.('loader')
+    if (loader === undefined || typeof loader?.entries !== 'function') return null
+    const rows: HostEntryRow[] = []
+    for (const entry of loader.entries()) {
+      const name = entry?.options?.name
+      if (typeof name !== 'string' || name === '' || name.startsWith('cordis:')) continue
+      let id: string
+      try {
+        id = String(entry.id)
+      } catch {
+        id = String(entry?.options?.id ?? '?')
+      }
+      let hasFiber = false
+      try {
+        hasFiber = Boolean(entry?.fiber?.uid)
+      } catch {
+        hasFiber = false
+      }
+      let disabled = false
+      try {
+        disabled = Boolean(entry?.disabled)
+      } catch {
+        disabled = false
+      }
+      rows.push({ id, name, state: disabled ? 'disabled' : hasFiber ? 'running' : 'not-running' })
+    }
+    rows.sort((a, b) => a.id.localeCompare(b.id))
+    return {
+      rows,
+      total: rows.length,
+      active: rows.filter((r) => r.state === 'running').length,
+      disabled: rows.filter((r) => r.state === 'disabled').length,
+      notRunning: rows.filter((r) => r.state === 'not-running').length
+    }
+  } catch {
+    return null
+  }
+}
+
+/** patch 文本里的重复行 id（重复 id 只有首行生效，后续被静默忽略）。 */
+export function scanPatchText(text: string): Array<{ id: string; count: number }> {
+  const idCount = new Map<string, number>()
+  for (const rawLine of text.split('\n')) {
+    const m = /^-\s*id:\s*['"]?([^'"\s]+)['"]?/.exec(rawLine.trim())
+    if (m !== null) idCount.set(m[1], (idCount.get(m[1]) ?? 0) + 1)
+  }
+  return [...idCount.entries()].filter(([, c]) => c > 1).map(([id, count]) => ({ id, count }))
+}
+
+/** 宿主事实采集：插件行 + patch 扫描 + 运行时版本。任何一段拿不到都不炸。 */
+export async function collectHostFacts(ctx: any): Promise<HostFacts> {
+  const runtime: HostFacts['runtime'] = {
+    node: process.versions.node,
+    electron: process.versions.electron,
+    loaderApi: undefined
+  }
+  try {
+    const internal = ctx?.get?.('loader')?.internal
+    if (internal?.version !== undefined) runtime.loaderApi = String(internal.version)
+  } catch { /* loader 不可用时无 loaderApi */ }
+
+  const rawEntries = collectEntries(ctx)
+  const entries: HostFacts['entries'] =
+    rawEntries === null
+      ? null
+      : {
+          total: rawEntries.total,
+          active: rawEntries.active,
+          disabled: rawEntries.disabled,
+          notRunning: rawEntries.notRunning,
+          notRunningRows: rawEntries.rows.filter((r) => r.state === 'not-running')
+        }
+
+  let patch: HostFacts['patch'] = null
+  try {
+    const profile = ctx?.get?.('profileContext')
+    const patchPath = profile?.patchPath
+    if (typeof patchPath === 'string') {
+      const { readFile } = await import('node:fs/promises')
+      let text = ''
+      try {
+        text = await readFile(patchPath, 'utf8')
+      } catch { /* patch 文件读不到按无重复处理 */ }
+      const duplicateIds = text === '' ? [] : scanPatchText(text)
+      const missingBundles: string[] = []
+      const bundles = Array.isArray(profile?.startedBundles) ? profile.startedBundles : []
+      const { existsSync } = await import('node:fs')
+      for (const b of bundles) {
+        // @deepseek-ai/* 随宿主发行，不在 profile/node_modules 里，查它全是误报
+        if (typeof b !== 'string' || b.startsWith('@deepseek-ai/')) continue
+        if (typeof profile?.dir === 'string' && !existsSync(join(profile.dir, 'node_modules', b))) {
+          missingBundles.push(b)
+        }
+      }
+      patch = { path: patchPath, duplicateIds, missingBundles }
+    }
+  } catch { patch = null }
+
+  return { available: entries !== null || patch !== null, entries, patch, runtime }
 }
 
 export interface HealthResult {
@@ -240,10 +416,10 @@ export interface HealthResult {
   disk: DiskInfo & { trendUsedDeltaGb?: number | null }
   memory: { pressurePct: number | null; freeMb: number | null }
   latency: number | null
-  dshDirs: Array<{ path: string; size: number }>
+  dshDirs: Array<{ path: string; size: number | null }>
   plugins: Array<Record<string, unknown>>
   env: Record<string, unknown>
-  previous: Record<string, unknown> | null
+  host: HostFacts
 }
 
 /** 读取上次快照做趋势对比。 */
@@ -279,10 +455,6 @@ async function saveSnapshot(stateDir: string, metrics: Record<string, unknown>, 
 
 export { saveSnapshot, loadPrevious }
 
-export function classify(severity: 'critical' | 'warning' | 'info', text: string): { severity: string; text: string } {
-  return { severity, text }
-}
-
 export function defineHealthTool(
   collect: () => Promise<HealthResult>,
   save: (r: HealthResult) => Promise<void>
@@ -291,7 +463,7 @@ export function defineHealthTool(
     name: 'health_check',
     description:
       '对 DeepSeek Harness 运行环境做一次体检：磁盘（APFS 数据卷）、内存压力、网络延迟、' +
-      '~/.dsh 各数据目录膨胀、插件版本落后、工具链可用性。' +
+      '~/.dsh 各数据目录膨胀、插件版本落后、工具链可用性，以及 DSH 宿主自身（插件行运行状态、patch 重复 id、缺失 bundle）。' +
       '只读，不删除任何东西。结果分级 CRITICAL/WARNING/INFO，并对比上次体检的趋势。',
     parameters: {},
     output: {
@@ -374,6 +546,43 @@ export function defineHealthTool(
             type: 'object',
             additionalProperties: true,
             properties: {}
+          },
+          host: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              available: { type: 'boolean', required: true },
+              entries_total: { type: 'integer' },
+              entries_active: { type: 'integer' },
+              entries_disabled: { type: 'integer' },
+              entries_not_running: { type: 'integer' },
+              entries_not_running_rows: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  additionalProperties: false,
+                  properties: {
+                    id: { type: 'string', required: true },
+                    name: { type: 'string', required: true },
+                    state: { type: 'string', required: true }
+                  }
+                }
+              },
+              patch_path: { type: 'string' },
+              patch_duplicate_ids: { type: 'array', items: { type: 'string' } },
+              patch_missing_bundles: { type: 'array', items: { type: 'string' } },
+              runtime: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  node: { type: 'string', required: true },
+                  electron: { type: 'string' },
+                  loader_api: { type: 'string' }
+                },
+                required: true
+              }
+            },
+            required: true
           }
         }
       },
@@ -402,6 +611,32 @@ export function defineHealthTool(
             lines.push(`  ${p.name}: ${p.installed}${p.outdated === true ? ` → ${latest}（可升级）` : ''}`)
           }
         }
+        const host = (v as Record<string, any>).host
+        if (host?.available === true) {
+          lines.push('DSH 宿主:')
+          const e = host.entries
+          if (e !== null && e !== undefined) {
+            let line = `  插件行: ${e.active}/${e.total} 运行中`
+            if (e.disabled > 0) line += `，${e.disabled} 已禁用`
+            if (e.notRunning > 0) line += `，${e.notRunning} 未运行`
+            lines.push(line)
+            for (const r of (host.entries_not_running_rows ?? []).slice(0, 5)) {
+              lines.push(`    [未运行] ${r.name} (${r.id})`)
+            }
+          }
+          if (host.patch !== null && host.patch !== undefined) {
+            for (const id of host.patch_duplicate_ids ?? []) lines.push(`    [patch 重复 id] ${id}`)
+            for (const b of host.patch_missing_bundles ?? []) lines.push(`    [bundle 缺失] ${b}`)
+          }
+          const rt = host.runtime
+          if (rt !== null && rt !== undefined) {
+            lines.push(
+              `  运行时: node ${rt.node}` +
+                (rt.electron !== undefined ? ` / electron ${rt.electron}` : '') +
+                (rt.loader_api !== undefined ? ` / loader ${rt.loader_api}` : '')
+            )
+          }
+        }
         return [{ type: 'text', text: lines.join('\n') }]
       }
     },
@@ -416,8 +651,12 @@ export function defineHealthTool(
         disk: {
           path: result.disk.path,
           ...(result.disk.usedPct !== null ? { used_pct: result.disk.usedPct } : {}),
-          ...(result.disk.free !== undefined ? { free_gb: Math.round((result.disk.free / 1024 ** 3) * 100) / 100 } : {}),
-          ...(result.disk.total !== undefined ? { total_gb: Math.round((result.disk.total / 1024 ** 3) * 100) / 100 } : {}),
+          ...(typeof result.disk.free === 'number'
+            ? { free_gb: Math.round((result.disk.free / 1024 ** 3) * 100) / 100 }
+            : {}),
+          ...(typeof result.disk.total === 'number'
+            ? { total_gb: Math.round((result.disk.total / 1024 ** 3) * 100) / 100 }
+            : {}),
           ...(result.disk.trendUsedDeltaGb !== null && result.disk.trendUsedDeltaGb !== undefined
             ? { trend_used_delta_gb: result.disk.trendUsedDeltaGb }
             : {})
@@ -427,17 +666,51 @@ export function defineHealthTool(
           ...(result.memory.freeMb !== null ? { free_mb: result.memory.freeMb } : {})
         },
         ...(result.latency !== null ? { latency_ms: result.latency } : {}),
-        dsh_dirs: result.dshDirs.map((d) => ({
-          path: d.path,
-          size_gb: Math.round((d.size / 1024 ** 3) * 100) / 100
-        })),
-        plugins: result.plugins.map((p) => ({
-          name: String(p.name),
-          installed: String(p.installed),
-          ...(typeof p.latest === 'string' ? { latest: p.latest } : {}),
-          ...(typeof p.outdated === 'boolean' ? { outdated: p.outdated } : {})
-        })),
-        env: result.env as Record<string, never>
+        dsh_dirs: result.dshDirs
+          .filter((d): d is { path: string; size: number } => d.size !== null)
+          .map((d) => ({
+            path: d.path,
+            size_gb: Math.round((d.size / 1024 ** 3) * 100) / 100
+          })),
+        plugins: result.plugins
+          .filter((p) => p.outdated !== undefined)
+          .map((p) => ({
+            name: String(p.name),
+            installed: String(p.installed),
+            ...(typeof p.latest === 'string' ? { latest: p.latest } : {}),
+            ...(typeof p.outdated === 'boolean' ? { outdated: p.outdated } : {})
+          })),
+        env: result.env as Record<string, never>,
+        host: {
+          available: result.host.available,
+          ...(result.host.entries !== null
+            ? {
+                entries_total: result.host.entries.total,
+                entries_active: result.host.entries.active,
+                entries_disabled: result.host.entries.disabled,
+                entries_not_running: result.host.entries.notRunning,
+                ...(result.host.entries.notRunning > 0
+                  ? {
+                      entries_not_running_rows: result.host.entries.notRunningRows
+                        .slice(0, 5)
+                        .map((r) => ({ id: r.id, name: r.name, state: r.state }))
+                    }
+                  : {})
+              }
+            : {}),
+          ...(result.host.patch !== null
+            ? {
+                patch_path: result.host.patch.path ?? undefined,
+                patch_duplicate_ids: result.host.patch.duplicateIds.map((d) => d.id),
+                patch_missing_bundles: [...result.host.patch.missingBundles]
+              }
+            : {}),
+          runtime: {
+            node: result.host.runtime.node,
+            ...(result.host.runtime.electron !== undefined ? { electron: result.host.runtime.electron } : {}),
+            ...(result.host.runtime.loaderApi !== undefined ? { loader_api: result.host.runtime.loaderApi } : {})
+          }
+        }
       }
     }
   })
@@ -456,60 +729,105 @@ function resolvePath(raw: string): string {
   return isAbsolute(t) ? t : resolve(t)
 }
 
-export function apply(ctx: any, config: HealthcheckConfig): void {
+export function apply(ctx: any, partialConfig: Partial<HealthcheckConfig> = {}): void {
+  // patch 里漏配任何一项都不该炸整行：全部兜底到 Config 声明的默认值
+  const config: HealthcheckConfig = {
+    stateDir: partialConfig.stateDir ?? join(homedir(), '.dsh', 'health'),
+    historyLimit: partialConfig.historyLimit ?? 200,
+    diskWarnPct: partialConfig.diskWarnPct ?? 80,
+    diskCriticalPct: partialConfig.diskCriticalPct ?? 90,
+    memoryWarnPct: partialConfig.memoryWarnPct ?? 80,
+    memoryCriticalPct: partialConfig.memoryCriticalPct ?? 95,
+    latencyWarnMs: partialConfig.latencyWarnMs ?? 150,
+    scanTimeoutMs: partialConfig.scanTimeoutMs ?? 30_000
+  }
   const home = homedir()
   const stateDir = resolvePath(config.stateDir)
   const profilePkgPath = join(process.cwd(), 'package.json')
 
   const collect = async (): Promise<HealthResult> => {
-    const [disk, memory, latency, dirs, plugins, env] = await Promise.all([
+    const [disk, memory, latency, dirs, plugins, env, host] = await Promise.all([
       diskInfo(),
       memoryPressure(),
       latencyMs(),
-      dshDirs(home),
-      pluginVersions(profilePkgPath),
-      envFacts()
+      dshDirs(home, config.scanTimeoutMs),
+      pluginVersions(profilePkgPath, config.scanTimeoutMs),
+      envFacts(),
+      collectHostFacts(ctx)
     ])
     const prev = await loadPrevious(stateDir)
 
-    // 趋势：磁盘已用增量（GB），对比上次快照
-    const prevDisk = (prev?.disk ?? {}) as { used?: number }
+    // 趋势：磁盘已用增量（GB），对比上次快照（df 失败的 null 快照会被 typeof 检查跳过）
+    const prevDisk = (prev?.disk ?? {}) as { used?: number | null }
     const trendUsedDeltaGb =
-      disk.used !== undefined && typeof prevDisk.used === 'number'
+      typeof disk.used === 'number' && typeof prevDisk.used === 'number'
         ? Math.round(((disk.used - prevDisk.used) / 1024 ** 3) * 10) / 10
         : null
 
     const findings: Array<{ severity: string; text: string }> = []
-    if (disk.usedPct !== null && disk.usedPct >= config.diskCriticalPct) {
-      findings.push(classify('critical', `磁盘使用率 ${disk.usedPct}%（≥${config.diskCriticalPct}%），可用 ${humanSize(disk.free)}`))
-    } else if (disk.usedPct !== null && disk.usedPct >= config.diskWarnPct) {
-      findings.push(classify('warning', `磁盘使用率 ${disk.usedPct}%（≥${config.diskWarnPct}%），可用 ${humanSize(disk.free)}`))
-    } else if (disk.usedPct !== null) {
-      findings.push(classify('info', `磁盘使用率 ${disk.usedPct}%，可用 ${humanSize(disk.free)}`))
+    if (disk.usedPct === null) {
+      findings.push({ severity: 'warning', text: `磁盘使用率不可测（${disk.error ?? 'df 失败'}）` })
+    } else if (disk.usedPct >= config.diskCriticalPct) {
+      findings.push({ severity: 'critical', text: `磁盘使用率 ${disk.usedPct}%（≥${config.diskCriticalPct}%），可用 ${humanSize(disk.free ?? 0)}` })
+    } else if (disk.usedPct >= config.diskWarnPct) {
+      findings.push({ severity: 'warning', text: `磁盘使用率 ${disk.usedPct}%（≥${config.diskWarnPct}%），可用 ${humanSize(disk.free ?? 0)}` })
+    } else {
+      findings.push({ severity: 'info', text: `磁盘使用率 ${disk.usedPct}%，可用 ${humanSize(disk.free ?? 0)}` })
     }
     if (trendUsedDeltaGb !== null && trendUsedDeltaGb > 5) {
-      findings.push(classify('warning', `磁盘已用较上次体检增加 ${trendUsedDeltaGb} GB，建议检查大目录来源`))
+      findings.push({ severity: 'warning', text: `磁盘已用较上次体检增加 ${trendUsedDeltaGb} GB，建议检查大目录来源` })
     }
-    if (memory.pressurePct !== null && memory.pressurePct >= config.memoryWarnPct) {
-      findings.push(classify('warning', `内存压力 ${memory.pressurePct}%（≥${config.memoryWarnPct}%）`))
+    if (memory.pressurePct !== null && memory.pressurePct >= config.memoryCriticalPct) {
+      findings.push({ severity: 'critical', text: `内存压力 ${memory.pressurePct}%（≥${config.memoryCriticalPct}%）` })
+    } else if (memory.pressurePct !== null && memory.pressurePct >= config.memoryWarnPct) {
+      findings.push({ severity: 'warning', text: `内存压力 ${memory.pressurePct}%（≥${config.memoryWarnPct}%）` })
     } else if (memory.pressurePct !== null) {
-      findings.push(classify('info', `内存压力 ${memory.pressurePct}%`))
+      findings.push({ severity: 'info', text: `内存压力 ${memory.pressurePct}%` })
     }
     if (latency !== null && latency >= config.latencyWarnMs) {
-      findings.push(classify('warning', `网络延迟 ${latency} ms（≥${config.latencyWarnMs} ms）`))
+      findings.push({ severity: 'warning', text: `网络延迟 ${latency} ms（≥${config.latencyWarnMs} ms）` })
     } else if (latency !== null) {
-      findings.push(classify('info', `网络延迟 ${latency} ms`))
+      findings.push({ severity: 'info', text: `网络延迟 ${latency} ms` })
     } else {
-      findings.push(classify('info', '网络延迟不可测（ping 失败或超时）'))
+      findings.push({ severity: 'info', text: '网络延迟不可测（ping 失败或超时）' })
     }
     for (const d of dirs) {
+      const label = `~/.dsh/${d.path.split('/').pop()}`
+      if (d.size === null) {
+        findings.push({ severity: 'info', text: `${label} 无法测量（du 超时或权限不足）` })
+        continue
+      }
       const gb = Math.round((d.size / 1024 ** 3) * 100) / 100
-      if (gb >= 1) findings.push(classify('warning', `~/.dsh/${d.path.split('/').pop()} 已达 ${gb} GB，可考虑清理`))
-      else if (gb >= 0.1) findings.push(classify('info', `~/.dsh/${d.path.split('/').pop()} ${gb} GB`))
+      if (gb >= 1) findings.push({ severity: 'warning', text: `${label} 已达 ${gb} GB，可考虑清理` })
+      else if (gb >= 0.1) findings.push({ severity: 'info', text: `${label} ${gb} GB` })
     }
     for (const p of plugins) {
+      if (typeof p.error === 'string') {
+        findings.push({ severity: 'info', text: `插件清单不可读（${p.error}），未做版本对比` })
+        continue
+      }
       if (p.outdated === true) {
-        findings.push(classify('info', `插件 ${p.name} 可升级：${p.installed} → ${p.latest}`))
+        findings.push({ severity: 'info', text: `插件 ${p.name} 可升级：${p.installed} → ${p.latest}` })
+      }
+    }
+    if (host.entries !== null) {
+      const e = host.entries
+      if (e.notRunning > 0) {
+        const names = e.notRunningRows.slice(0, 3).map((r) => r.name).join(', ')
+        findings.push({
+          severity: 'warning',
+          text: `宿主插件行 ${e.notRunning}/${e.total} 未运行（可能 import 或 apply 失败）：${names}${e.notRunning > 3 ? ' 等' : ''}`
+        })
+      } else {
+        findings.push({ severity: 'info', text: `宿主插件行 ${e.active}/${e.total} 运行中` })
+      }
+    }
+    if (host.patch !== null) {
+      for (const d of host.patch.duplicateIds) {
+        findings.push({ severity: 'warning', text: `patch 存在重复 id「${d.id}」（出现 ${d.count} 次，仅首行生效）` })
+      }
+      if (host.patch.missingBundles.length > 0) {
+        findings.push({ severity: 'critical', text: `profile 声明的 bundle 未安装：${host.patch.missingBundles.join(', ')}` })
       }
     }
 
@@ -527,7 +845,7 @@ export function apply(ctx: any, config: HealthcheckConfig): void {
       dshDirs: dirs,
       plugins,
       env,
-      previous: prev
+      host
     }
   }
 
@@ -536,7 +854,8 @@ export function apply(ctx: any, config: HealthcheckConfig): void {
       timestamp: new Date().toISOString(),
       disk: { used: r.disk.used },
       memory: { pressurePct: r.memory.pressurePct },
-      latency: r.latency
+      latency: r.latency,
+      host: { notRunning: r.host.entries?.notRunning ?? null }
     }, config.historyLimit)
   }
 

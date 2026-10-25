@@ -1,8 +1,9 @@
 {
   "name": "dsh-healthcheck",
-  "version": "0.1.1",
-  "description": "DeepSeek Harness 环境体检插件：磁盘/内存/延迟/缓存膨胀/插件版本落后检测，历史基线趋势对比。只读，不删任何东西。融入了 sys-doctor/pc-guardian 的体检方法论。",
+  "version": "0.2.1",
+  "description": "DeepSeek Harness 环境体检插件：磁盘/内存/延迟/缓存膨胀/插件版本落后检测 + DSH 宿主自身体检（插件行、patch 重复与缺包），历史基线趋势对比。只读，不删任何东西。宿主体检部分借鉴 louisyeaaah/dsh-doctor。",
   "keywords": [
+    "deepseek-harness",
     "deepseek",
     "harness",
     "dsh",
@@ -10,6 +11,7 @@
     "plugin",
     "health",
     "diagnostic",
+    "doctor",
     "cleanup",
     "体检"
   ],
@@ -26,15 +28,19 @@
     "README.zh.md"
   ],
   "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
-    }
+    },
+    "manifestVersion": 1
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "*",
-    "@deepseek-ai/dsh-tools": "^0.1.0-rc.6",
-    "@deepseek-ai/schemastery": "^3.18.1"
+    "@deepseek-ai/dsh-tools": ">=0.1.0-rc.6 <0.3.0-0",
+    "@deepseek-ai/schemastery": ">=3.18.1 <4.0.0-0"
   },
   "devDependencies": {
     "@types/node": "^26.2.0",
